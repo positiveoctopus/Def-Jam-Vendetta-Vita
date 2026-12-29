@@ -1,0 +1,57 @@
+# Game pack SLUS-20639 v1.00 (NTSC-U). Facts only: no game code, no game data.
+# Keys: ps2rc/tree/src/games/_template/pack.toml. The values that need the disc (elf_size, elf_sha256, data_end,
+# bss_end) are written by tools/import_disc.py into pack.private.toml, which PS2RC merges over this file.
+format = 1
+
+[id]
+serial = "SLUS-20639"
+version = "1.00"                           # assumed: import_disc.py stops if SYSTEM.CNF says otherwise
+region = "NTSC-U"
+boot_elf = "SLUS_206.39"
+psp_title = "PS2RC SLUS-20639"
+
+[verify]
+system_cnf_boot2 = 'cdrom0:\SLUS_206.39;1'
+elf_size = 0                               # pack.private.toml
+elf_sha256 = ""                            # pack.private.toml
+
+[memory]
+code = [0x00100000, 0x0021F728]            # .text; the VU1 microcode (.vutext) starts at 0x0021F730
+data_end = 0x0021F728                      # PLACEHOLDER: pack.private.toml
+bss_end = 0x0021F728                       # PLACEHOLDER: pack.private.toml (.bss is about 27.6 MB)
+ram_end_psp = 0x02000000                   # all 32 MB: the game's main stack is 0x01F00000-0x02000000
+
+[runtime]
+main_loop = ""                             # not known yet: to be found on the first host run
+cfg = "ps2rc.cfg"
+psp_module = "PS2RC"
+
+[translate]
+variant = "v5s4y3rxm"                      # fast; v0 = exact everywhere, the reference
+unit = "main"
+functions = "{work}/djv/functions.pkl"     # convert/discover.py
+non_abi = "{work}/djv/non_abi.json"        # convert/discover.py
+exempt = true
+rlive = true
+
+[build]
+translation = "{work}/djv/trans"
+hooks = "hooks.def"
+trapset = "{work}/djv/trapset.txt"         # convert/discover.py
+pkg_out = "{work}/djv/psp"
+y_hdr = "mb,be"
+y_gen = ""
+sources = ["src", "{work}/djv/gen_vu1"]    # gen_vu1: convert/vu1_to_c.py (the VU1 microprograms in C)
+
+[run]
+discmap = "{work}/djv/discmap.txt"
+out = "{work}/djv/runs"
+
+[stage]
+include = ["*"]
+files = []
+
+[convert]
+analysis = [["{pack}/convert/discover.py"]]
+analysis_outputs = ["{work}/djv/functions.pkl", "{work}/djv/trapset.txt"]
+translate = ["{repo}/ps2rc/pipeline/translate.py", "--pack", "{pack}", "--out", "{translation}"]

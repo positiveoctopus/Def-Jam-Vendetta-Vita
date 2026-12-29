@@ -1,0 +1,12 @@
+# the PS2RC-Vita checkout and everything made from a disc stay on this machine
+/ps2rc/
+/work/
+/venv/
+*.iso
+*.chd
+*.elf
+*.vpk
+pack.private.toml
+local.toml
+__pycache__/
+*.tar.gz

@@ -1,0 +1,157 @@
+/* hooks.def - SLUS-20639 v1.00: the Sony library functions the PS2RC core replaces by name.
+ *
+ * Addresses: public facts from the function lists of two PC recompilations of this game (README.md, Sources), checked
+ * by tools/import_disc.py against the program itself (SHA-1 c02b744d...): every one is a function start.
+ *
+ * Not here: DelayThread, StartThread wrapper, timer alarms: this older SDK does not have them; the game uses the
+ * kernel's system calls, which the core implements.
+ */
+
+/* ---- libkernl: threads, tty, cache */
+HOOK(00214bc0, Exit)   /* the raw system call 4 stub: PS2RC's kernel layer has no call 4 */
+HOOK(00215568, write)
+HOOK(002155e8, read)
+HOOK(002157f0, _sceSDC)
+HOOK(00215930, _sceIDC)
+HOOK(00215d78, InitThread)
+HOOK(00215e50, iWakeupThread)
+HOOK(00215ee8, iRotateThreadReadyQueue)
+HOOK(00215f68, iSuspendThread)
+HOOK(0021d410, _InitSys)
+
+/* ---- SIF / IOP control */
+HOOK(00216f38, sceSifInitCmd)
+HOOK(00217220, sceSifAddCmdHandler)
+HOOK(002173b0, djv_SifSendCmd)   /* djv_S*: src/djv_snd.c */
+HOOK(002173f0, djv_iSifSendCmd)
+HOOK(00217608, sceSifInitRpc)
+HOOK(00217c78, sceSifBindRpc)
+HOOK(00217e48, sceSifCallRpc)
+HOOK(00218038, sceSifCheckStatRpc)
+HOOK(0021bc28, sceSifInitIopHeap)
+HOOK(0021bcb0, sceSifAllocIopHeap)
+HOOK(0021be38, sceSifLoadIopHeap)
+HOOK(0021c308, sceSifLoadFileReset)
+HOOK(0021c340, _sceSifLoadModuleBuffer)
+HOOK(0021c950, _sceSifLoadModule)
+HOOK(0021ced8, sceSifResetIop)
+HOOK(0021d018, sceSifIsAliveIop)
+HOOK(0021d040, sceSifSyncIop)
+HOOK(0021d078, sceSifRebootIop)
+
+/* ---- fileio */
+HOOK(00218ba0, sceFsInit)
+HOOK(00218e38, sceFsReset)
+HOOK(00218e70, sceOpen)
+HOOK(002190f8, sceClose)
+HOOK(00219278, sceLseek)
+HOOK(002194b0, sceRead)
+HOOK(00219710, sceWrite)
+HOOK(002199d0, sceIoctl)
+HOOK(0021a670, sceDopen)
+HOOK(0021a9f8, sceGetstat)
+HOOK(0021b410, sceLseek64)
+
+/* ---- libcdvd */
+HOOK(001a1978, djv_DebugPrint)   /* src/djv_debug.c */
+HOOK(001bb3b8, djv_PlayMovie)   /* src/djv_movie.c */
+HOOK(001d6818, djv_SndBeat)
+HOOK(001fc870, djv_CdCallback)   /* djv_*: src/djv_cd.c */
+HOOK(001fca30, djv_CdInitEeCB)
+HOOK(001fccd8, sceCdPOffCallback)
+HOOK(001fce08, sceCdLayerSearchFile)
+HOOK(001fd2b0, sceCdNcmdDiskReady)
+HOOK(001fd348, djv_CdSync)
+HOOK(001fdb68, djv_CdRead)
+HOOK(001fdd48, djv_CdGetToc)
+HOOK(001fdfd8, djv_CdStop)
+HOOK(001fe088, djv_CdGetDiskType)
+HOOK(001fe120, djv_CdGetError)
+HOOK(001fd3e8, sceCdSyncS)
+HOOK(001fd5c8, sceCdInit)
+HOOK(001fd8a8, sceCdDiskReady)
+HOOK(001fdaa0, sceCdMmode)
+HOOK(001fe1b8, sceCdReadClock)
+
+/* ---- libpad */
+HOOK(001fb090, scePadInit)
+HOOK(001fb1d0, scePadInit2)
+HOOK(001fb270, scePadEnd)
+HOOK(001fb2f0, scePadPortOpen)
+HOOK(001fb4d8, scePadPortClose)
+HOOK(001fb5f0, scePadGetFrameCount)
+HOOK(001fb640, djv_PadRead)   /* djv_Pad*: src/djv_pad.c */
+HOOK(001fb6c0, scePadGetState)
+HOOK(001fb770, scePadSetReqState)
+HOOK(001fb7d8, scePadGetReqState)
+HOOK(001fb860, djv_PadInfoAct)
+HOOK(001fb980, scePadInfoComb)
+HOOK(001fbaa0, scePadInfoMode)
+HOOK(001fbbd8, scePadSetMainMode)
+HOOK(001fbc90, scePadSetActDirect)
+HOOK(001fbd50, scePadSetActAlign)
+HOOK(001fbe28, scePadGetButtonMask)
+HOOK(001fbee0, scePadSetButtonInfo)
+HOOK(001fbf90, djv_PadInfoPressMode)
+HOOK(001fbff0, djv_PadEnterPressMode)
+HOOK(001fc048, djv_PadExitPressMode)
+HOOK(001fc0a0, scePadSetVrefParam)
+HOOK(001fc170, scePadGetPortMax)
+HOOK(001fc1d8, scePadGetSlotMax)
+HOOK(001fc240, scePadGetModVersion)
+HOOK(001fc2a8, scePadSetWarningLevel)
+
+/* ---- libmc */
+HOOK(001fe2b0, sceMcInit)
+HOOK(001fe468, sceMcEnd)
+HOOK(001fe590, sceMcGetSlotMax)
+HOOK(001fe658, sceMcOpen)
+HOOK(001fe780, sceMcMkdir)
+HOOK(001fe7b8, sceMcClose)
+HOOK(001fe870, sceMcSeek)
+HOOK(001fe9d8, sceMcRead)
+HOOK(001feaf0, sceMcWrite)
+HOOK(001fecd8, sceMcSync)
+HOOK(001fee10, sceMcGetInfo)
+HOOK(001fef90, sceMcUdCheckNewCard)
+HOOK(001ff000, sceMcGetDir)
+HOOK(001ff1d0, sceMcChdir)
+HOOK(001ff310, sceMcFormat)
+HOOK(001ff3e0, sceMcDelete)
+HOOK(001ff4f8, sceMcFlush)
+HOOK(001ff5b0, sceMcSetFileInfo)
+HOOK(001ff778, sceMcRename)
+HOOK(001ff8d0, sceMcUnformat)
+HOOK(001ff9a0, sceMcGetEntSpace)
+
+/* ---- libgraph */
+HOOK(001f7690, sceGsResetGraph)
+HOOK(001f7830, sceGsResetPath)
+HOOK(001f7898, sceGsSyncV)
+HOOK(001f7930, sceGsSyncPath)
+
+/* ---- C library (speed) */
+HOOK(0020df5c, memcpy)
+HOOK(0020e110, memset)
+
+/* ---- matrix products (src/djv_math.c) */
+HOOK(001b6520, djv_MatMul)
+HOOK(001b6598, djv_MatMulBy)
+HOOK(001b6c88, djv_MatMove)
+
+/* ---- what else costs most in a match (src/djv_math.c) */
+HOOK(001b6358, djv_Cos)
+HOOK(001b6410, djv_Sin)
+HOOK(001b71d8, djv_QuatMat)
+HOOK(001e8088, djv_Resample)
+HOOK(001e9948, djv_MixAdd)
+
+/* ---- what only draws, left out for pictures that are not shown (src/djv_draw.c) */
+HOOK(001b9348, djv_ModelJoints)
+HOOK(001b93a0, djv_ModelDraw)
+HOOK(001a2150, djv_DrawArena)
+HOOK(001a2438, djv_DrawArena2)
+HOOK(001a2930, djv_DrawFloor)
+HOOK(001b2088, djv_DrawFighter2)
+/* ---- the perspective, for 16:9 */
+HOOK(001a1768, djv_SetFov)

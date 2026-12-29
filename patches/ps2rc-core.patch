@@ -1,0 +1,466 @@
+diff --git a/tree/src/hle/core/hle.h b/tree/src/hle/core/hle.h
+index 498dd8e..0c13edf 100644
+--- a/tree/src/hle/core/hle.h
++++ b/tree/src/hle/core/hle.h
+@@ -214,7 +214,10 @@ extern uint32_t hle_intc_stat, hle_intc_mask, hle_dmac_stat;  /* D_STAT: CIS bit
+ /* alarms: guest callback (interrupt context) or thread wakeup at an absolute virtual time */
+ int hle_alarm_add(uint64_t when, uint32_t fn, uint32_t arg, uint32_t gp, int kind, int thread_id);
+ int hle_alarm_cancel(int id);
+-enum { ALARM_TIMER = 1, ALARM_THREAD_DELAY = 2, ALARM_KERNEL = 3 };
++enum { ALARM_TIMER = 1, ALARM_THREAD_DELAY = 2, ALARM_KERNEL = 3, ALARM_HSYNC = 4, ALARM_HWTIMER = 5,
++       ALARM_CALL = 6 };             /* one shot: fn(thread_id, arg), for a pack's delayed library callbacks */
++void hle_timer_event(int t);        /* an EE timer reached its compare value / overflowed (hle_mmio.c) */
++uint64_t hle_hsync_cycles(void);    /* EE cycles per scan line */
+ 
+ /* ------------------------------------------------------------------ COP0 (rt_fatal side) */
+ extern uint32_t hle_cop0[32];
+diff --git a/tree/src/hle/core/hle_memcard.c b/tree/src/hle/core/hle_memcard.c
+index 83a84eb..2802a83 100644
+--- a/tree/src/hle/core/hle_memcard.c
++++ b/tree/src/hle/core/hle_memcard.c
+@@ -59,7 +59,10 @@ enum { MCF_GET_INFO = 1, MCF_OPEN, MCF_CLOSE, MCF_SEEK, MCF_READ, MCF_WRITE, MCF
+ #define MC_DENIED     (-5)
+ #define MC_NOTEMPTY   (-6)
+ #define MC_UPLIMIT    (-7)
+-#define MC_NOCARD     (-10)
++/* the "no card" result: -10, or what the pack says (some games retry on -10 and take only a lower value, as the
++   console's card manager returns, for an empty slot) */
++int hle_pack_mc_nocard(void) __attribute__((weak));
++#define MC_NOCARD     (hle_pack_mc_nocard ? hle_pack_mc_nocard() : -10)
+ #define MCA_READ      0x0001
+ #define MCA_WRITE     0x0002
+ #define MCA_EXEC      0x0004
+diff --git a/tree/src/hle/core/hle_mmio.c b/tree/src/hle/core/hle_mmio.c
+index f94d848..36d2db6 100644
+--- a/tree/src/hle/core/hle_mmio.c
++++ b/tree/src/hle/core/hle_mmio.c
+@@ -64,12 +64,66 @@ static int chan_of(uint32_t off)
+     return -1;
+ }
+ 
++/* EE timers T0-T3. T_MODE: CLKS bits 0-1, ZRET 6 (count back to 0 at the compare value), CUE 7 (counting), CMPE 8 /
++   OVFE 9 (interrupt enables), EQUF 10 / OVFF 11 (flags, write 1 to clear; an interrupt needs the flag to go 0 -> 1).
++   Gate modes are not modelled. timer_base: bus time at which the count was 0; timer_held: the count while stopped. */
++static uint32_t timer_held[4];
++static int timer_alarm[4];
++#define T_MODE(t) R((t) * 0x800 + 0x10)
++#define T_COMP(t) (R((t) * 0x800 + 0x20) & 0xFFFFu)
++static const uint32_t timer_div[4] = {1, 16, 256, 9372};
++
++static uint64_t timer_ticks(int t) { return (hle_vtime / 2 - timer_base[t]) / timer_div[T_MODE(t) & 3]; }
++
+ static uint32_t timer_count(int t)
+ {
+-    uint32_t mode = R(t * 0x800 + 0x10);
+-    static const uint32_t div[4] = {1, 16, 256, 9372};
+-    uint64_t bus = hle_vtime / 2;
+-    return (uint32_t)(((bus - timer_base[t]) / div[mode & 3]) & 0xFFFF);
++    if (!(T_MODE(t) & 0x80)) return timer_held[t];
++    uint64_t n = timer_ticks(t);
++    if ((T_MODE(t) & 0x40) && T_COMP(t)) return (uint32_t)(n % T_COMP(t));
++    return (uint32_t)(n & 0xFFFF);
++}
++static void timer_set(int t, uint32_t count)
++{
++    timer_held[t] = count & 0xFFFF;
++    timer_base[t] = hle_vtime / 2 - (uint64_t)timer_held[t] * timer_div[T_MODE(t) & 3];
++}
++static uint32_t timer_flags[4];                      /* the flags the armed event sets */
++static void timer_arm(int t)
++{
++    if (timer_alarm[t]) hle_alarm_cancel(timer_alarm[t]);
++    timer_alarm[t] = 0;
++    uint32_t mode = T_MODE(t), comp = T_COMP(t);
++    if (!(mode & 0x80) || !(mode & 0x300)) return;
++    uint32_t count = timer_count(t), to_ovf = 0x10000 - count, to_cmp = (comp - count) & 0xFFFF, d;
++    if (!to_cmp) to_cmp = (mode & 0x40) && comp ? comp : 0x10000;
++    if ((mode & 0x40) && comp) { d = to_cmp; timer_flags[t] = 0x400; }
++    else if (to_cmp < to_ovf) { d = to_cmp; timer_flags[t] = 0x400; }
++    else { d = to_ovf; timer_flags[t] = to_cmp == to_ovf ? 0xC00 : 0x800; }
++    timer_alarm[t] = hle_alarm_add(2 * (timer_base[t] + (timer_ticks(t) + d) * timer_div[mode & 3]), 0, 0, 0,
++                                   ALARM_HWTIMER, t);
++}
++void hle_timer_event(int t)
++{
++    uint32_t mode = T_MODE(t), rise = timer_flags[t] & ~mode;
++    timer_alarm[t] = 0;
++    T_MODE(t) = mode | timer_flags[t];
++    if (rise & (mode << 2) & 0xC00) hle_intc_raise(9 + t);
++    timer_arm(t);
++}
++static void timer_write(int t, uint32_t r, uint32_t v)
++{
++    uint32_t count = timer_count(t);
++    if (r == 0x10) {
++        uint32_t old = T_MODE(t);
++        T_MODE(t) = (v & 0x3FF) | (old & 0xC00 & ~v);
++        timer_set(t, count);
++    } else if (r == 0x00) {
++        timer_set(t, v);
++    } else {
++        R(t * 0x800 + r) = v & 0xFFFF;
++        if (r == 0x20) timer_set(t, count);
++    }
++    timer_arm(t);
+ }
+ 
+ static int timer_of(uint32_t off)
+@@ -158,6 +212,12 @@ static void spr_copy_from(uint32_t sadr, uint32_t madr, uint32_t qwc)      /* SP
+     }
+ }
+ 
++uint8_t *hle_dma_qw(uint32_t addr) { return dma_qw(addr); }              /* for a pack that provides the graphics path */
++uint64_t hle_gs_priv(uint32_t off) { return gspriv[(off & 0x1FFF) >> 3]; }
++void hle_pack_gfx_dma(int ch, uint32_t chcr, uint32_t *madr, uint32_t qwc, uint32_t *tadr) __attribute__((weak));
++void hle_pack_vif1_fifo(const uint32_t *w) __attribute__((weak));
++void hle_pack_gs_priv(uint32_t off, uint64_t v) __attribute__((weak));   /* after a write */
++
+ static uint64_t tagword(uint32_t a)
+ {
+     uint64_t v = 0x70000000ull << 0;                 /* unreadable tag: id 7 (end) */
+@@ -259,7 +319,10 @@ void hle_dma_kick(R5900Ctx *c, int ch)
+     } else {
+         /* VIF0/VIF1/GIF/IPU/SIF: graphics/MPEG/IOP data is dropped; the transfer completes immediately */
+         dma_qwords[ch] += qwc;
+-        madr += 16 * qwc;
++        if (hle_pack_gfx_dma && (ch == 1 || ch == 2)) {
++            hle_pack_gfx_dma(ch, chcr, &madr, qwc, &tadr);
++            R(b + 0x30) = tadr;
++        } else madr += 16 * qwc;
+         if (ch == 2 && path3_masked) gif_fifo_parked = 1;
+         if (ch == 1) path3_masked = gif_fifo_parked = 0;
+     }
+@@ -296,13 +359,7 @@ static void eereg_write(R5900Ctx *c, uint32_t off, uint32_t v)
+ {
+     if (off < 0x2000) {
+         int t = timer_of(off);
+-        if ((off & 0x7FF) == 0x00) {                 /* COUNT write: rebase */
+-            static const uint32_t div[4] = {1, 16, 256, 9372};
+-            uint32_t mode = R((off & ~0x7FFu) + 0x10);
+-            timer_base[t] = hle_vtime / 2 - (uint64_t)(v & 0xFFFF) * div[mode & 3];
+-            return;
+-        }
+-        R(off) = v;
++        timer_write(t, off & 0x7F0, v);
+         return;
+     }
+     switch (off) {
+@@ -426,6 +483,7 @@ static void mem_write(R5900Ctx *c, uint32_t a, int size, uint64_t v)
+             uint64_t m = (size == 4 ? 0xFFFFFFFFull : size == 2 ? 0xFFFFull : 0xFFull) << (8 * (off & 7));
+             gspriv[off >> 3] = (old & ~m) | ((v << (8 * (off & 7))) & m);
+         }
++        if (hle_pack_gs_priv) hle_pack_gs_priv(off & ~7u, gspriv[off >> 3]);
+         return;
+     }
+     if (pa >= 0x10000000u && pa < 0x11000000u) return;
+@@ -546,6 +604,7 @@ static __attribute__((noinline)) void mem_write128_slow(R5900Ctx *c, uint32_t a,
+         for (int i = 0; i < 4; i++)
+             if (((s->w[i] >> 24) & 0x7F) == 0x06) path3_masked = (s->w[i] >> 15) & 1;
+         if (!path3_masked) gif_fifo_parked = 0;
++        if (hle_pack_vif1_fifo) hle_pack_vif1_fifo(s->w);
+         return;
+     }
+     if (pa >= 0x10004000u && pa < 0x10008000u) return;   /* VIF0/GIF/IPU FIFOs: graphics data dropped */
+diff --git a/tree/src/hle/core/hle_sched.c b/tree/src/hle/core/hle_sched.c
+index d0d6ab0..d2e034a 100644
+--- a/tree/src/hle/core/hle_sched.c
++++ b/tree/src/hle/core/hle_sched.c
+@@ -442,9 +442,12 @@ int hle_alarm_cancel(int id)
+ 
+ /* ------------------------------------------------------------------ time and events */
+ static uint64_t frame_cycles(void) { return EE_HZ / (uint64_t)hle_vblank_hz; }
++uint64_t hle_hsync_cycles(void) { return EE_HZ / (hle_vblank_hz == 50 ? 15625u : 15734u); }
+ 
++void hle_pack_vblank(uint64_t frame) __attribute__((weak));      /* every vertical blank */
+ void hle_frame_event(void)
+ {
++    if (hle_pack_vblank) hle_pack_vblank(hle_frame);
+     for (int i = 1; i < HLE_MAX_THREADS; i++) {
+         HleThread *t = &threads[i];
+         if (t->status == TS_WAIT && t->wait_kind == WK_VSYNC) hle_make_ready(t);
+@@ -481,7 +484,10 @@ static void process_due_events(void)
+     for (int i = 0; i < MAX_ALARMS; i++) {
+         Alarm *a = &alarms[i];
+         if (!a->used || a->pending || hle_vtime < a->when) continue;
+-        if (a->kind == ALARM_THREAD_DELAY) {
++        if (a->kind == ALARM_HWTIMER) {                     /* EE timer: raises its INTC cause and arms the next event */
++            a->used = 0;
++            hle_timer_event(a->thread);
++        } else if (a->kind == ALARM_THREAD_DELAY) {
+             HleThread *t = hle_thread(a->thread);
+             a->used = 0;
+             if (t && t->status == TS_WAIT && t->wait_kind == WK_DELAY) hle_make_ready(t);
+@@ -532,7 +538,7 @@ static int pending_work(void)
+ {
+     if (hle_intc_stat & hle_intc_mask) return 1;
+     if ((hle_dmac_stat & 0x3FF) & (hle_dmac_stat >> 16)) return 1;
+-#ifndef HLE_PSP
++#if !defined(HLE_PSP) && !defined(HLE_VITA)
+     {   /* host: the counter must agree with the table (checked at every call; a mismatch is logged once) */
+         int n = 0;
+         static int warned;
+@@ -599,8 +605,16 @@ static void run_interrupts(void)
+             ic->ram = hle_ram;
+             ic->ram_mask = HLE_RAM_SIZE - 1;
+             ic->r[4].d[0] = (uint64_t)id;
+-            ic->r[5].d[0] = a->when / 2;
+-            ic->r[6].d[0] = hle_vtime / 2;
++            if (a->kind == ALARM_HSYNC) {                   /* kernel alarm, one shot: handler(id, time, arg) */
++                ic->r[5].d[0] = (uint64_t)(a->thread & 0xFFFF);
++                ic->r[6].d[0] = (uint64_t)(int64_t)(int32_t)a->arg;
++            } else if (a->kind == ALARM_CALL) {
++                ic->r[4].d[0] = (uint64_t)(int64_t)a->thread;
++                ic->r[5].d[0] = (uint64_t)(int64_t)(int32_t)a->arg;
++            } else {
++                ic->r[5].d[0] = a->when / 2;
++                ic->r[6].d[0] = hle_vtime / 2;
++            }
+             ic->r[7].d[0] = (uint64_t)(int64_t)(int32_t)a->arg;
+             ic->r[8].d[0] = 0;
+             ic->r[28].d[0] = (uint64_t)(int64_t)(int32_t)a->gp;
+@@ -611,7 +625,7 @@ static void run_interrupts(void)
+             rc_dispatch(ic, a->fn);
+             uint64_t again = ic->r[2].d[0];
+             if (a->used && a->id == id) {
+-                if (again) { a->when = hle_vtime + 2 * again; next_due = 0; }   /* re-arm (handler returned a new delay) */
++                if (again && a->kind != ALARM_HSYNC && a->kind != ALARM_CALL) { a->when = hle_vtime + 2 * again; next_due = 0; }   /* re-arm (handler returned a new delay) */
+                 else a->used = 0;
+             }
+         }
+diff --git a/tree/src/hle/core/hle_syscall.c b/tree/src/hle/core/hle_syscall.c
+index 5c44325..4dc553e 100644
+--- a/tree/src/hle/core/hle_syscall.c
++++ b/tree/src/hle/core/hle_syscall.c
+@@ -5,6 +5,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include "hle.h"
++void hle_pack_sif_dma(uint32_t src, uint32_t dst, uint32_t size) __attribute__((weak));   /* sceSifSetDma: a block for the IOP */
+ #include "hle_prof.h"                          /* build 22: PZ_SCOPE zones */
+ 
+ static uint32_t main_stack_base, main_stack_size, heap_end;
+@@ -85,7 +86,7 @@ static void sys_entry(R5900Ctx *c)
+         break;
+     case 16:                                                 /* AddIntcHandler(cause, handler, next, arg) */
+         r = hle_add_intc_handler((int)a0, a1, (int)a2, a3, (uint32_t)c->r[28].d[0]);
+-        LOG("AddIntcHandler(cause %u, %08x, next %d, arg %08x) = %d\n", a0, a1, (int)a2, a3, r);
++        if (r < 20) LOG("AddIntcHandler(cause %u, %08x, next %d, arg %08x) = %d\n", a0, a1, (int)a2, a3, r);
+         break;
+     case 17:
+         r = hle_remove_intc_handler((int)a0, (int)a1);
+@@ -357,6 +358,8 @@ static void sys_entry(R5900Ctx *c)
+         for (uint32_t i = 0; i < a1; i++)
+             VLOG("  SIF DMA %u: src %08x -> IOP %08x size %x attr %x\n", i, gw(a0 + 16 * i), gw(a0 + 16 * i + 4),
+                  gw(a0 + 16 * i + 8), gw(a0 + 16 * i + 12));
++        if (hle_pack_sif_dma)
++            for (uint32_t i = 0; i < a1; i++) hle_pack_sif_dma(gw(a0 + 16 * i), gw(a0 + 16 * i + 4), gw(a0 + 16 * i + 8));
+         r = ++dma_id;
+         break;
+     }
+@@ -371,6 +374,13 @@ static void sys_entry(R5900Ctx *c)
+         r = (int32_t)sif_reg[a0 & 31];
+         if ((a0 & 31) == 4) r |= 0x70000;                    /* SMFLG: IOP-side SIF/RPC initialised */
+         break;
++    case 252: case -254:                                     /* SetAlarm / iSetAlarm(u16 lines, fn, arg) */
++        r = hle_alarm_add(hle_vtime + (uint64_t)(a0 & 0xFFFF) * hle_hsync_cycles(), a1, a2, (uint32_t)c->r[28].d[0],
++                          ALARM_HSYNC, (int)(a0 & 0xFFFF));
++        break;
++    case 253: case -255:                                     /* ReleaseAlarm / iReleaseAlarm(id) */
++        r = hle_alarm_cancel((int)a0);
++        break;
+     case 124:
+         r = -1;
+         break;
+diff --git a/tree/src/hle/host/hle_host.c b/tree/src/hle/host/hle_host.c
+index 024548f..1574582 100644
+--- a/tree/src/hle/host/hle_host.c
++++ b/tree/src/hle/host/hle_host.c
+@@ -129,7 +129,7 @@ int hle_plat_hw_totals(uint64_t tot[20], uint64_t *us) { (void)tot; (void)us; re
+    button bits, active high, as hle/psp/hle_pad.c returns them, e.g. 4000 = Cross, 0008 = START) - deterministic.
+    "T0-T1:MASK@XX,YY" also holds the LEFT stick at XX,YY (hex 00-ff, 80 = centre; 80,00 = full forward) for that
+    interval, e.g. 60-90:0@80,00 pushes the stick forward for 30 s. */
+-#define MAX_PAD_EV 32
++#define MAX_PAD_EV 4096
+ static struct { double t0, t1; uint16_t m; int lx, ly; } pad_ev[MAX_PAD_EV];
+ static int n_pad_ev;
+ static void pad_script(const char *s)
+diff --git a/tree/src/ps2rc/backend_c.py b/tree/src/ps2rc/backend_c.py
+index 71e1ea5..8616931 100644
+--- a/tree/src/ps2rc/backend_c.py
++++ b/tree/src/ps2rc/backend_c.py
+@@ -379,8 +379,8 @@ _ALU3 = {"addu": "SX32((uint32_t){a} + (uint32_t){b})", "add": "SX32((uint32_t){
+          "daddu": "({a} + {b})", "dadd": "({a} + {b})", "dsubu": "({a} - {b})", "dsub": "({a} - {b})"}
+ _MMI3 = {"paddw", "psubw", "psubb", "paddub", "padduw", "psubsw", "pand", "por", "pxor", "pnor", "pcpyld", "pcpyud",
+          "pextlw", "pextuw", "pextlh", "pextlb", "ppacw", "pinteh", "pcgtw", "pceqw", "pmaxw", "pminw",
+-         "paddh", "pcgth", "pmaxh", "pminh", "ppacb", "pextub"}
+-_MMI_SHIFT = {"psllw", "psrlw", "psllh", "psrlh", "psrah"}
++         "paddh", "pcgth", "pmaxh", "pminh", "ppacb", "ppach", "pextub"}
++_MMI_SHIFT = {"psllw", "psrlw", "psllh", "psrlh", "psrah", "psraw"}
+ _MMI1 = {"ppac5", "pexew", "prot3w", "pcpyh"}
+ _LOADS = {"lb": "SX8", "lbu": "ZX8", "lh": "SX16", "lhu": "ZX16", "lw": "SXW", "lwu": "ZXW", "ld": "D"}
+ 
+diff --git a/tree/src/ps2rc/vu/macro.py b/tree/src/ps2rc/vu/macro.py
+index edb2f95..b03b545 100644
+--- a/tree/src/ps2rc/vu/macro.py
++++ b/tree/src/ps2rc/vu/macro.py
+@@ -6,8 +6,8 @@ The C side lives in runtime/r5900_rt.h ("VU0 macro mode"): VU0 state in R5900Ctx
+ references: the "VU0 macro mode" section of r5900_rt.h.
+ 
+ Supported: FMAC add/sub/mul/madd/msub in every form (lane-wise, x/y/z/w broadcast, I, Q; Fd and ACC destinations),
+-VMOVE, VMR32, VABS, VNOP, VWAITQ, VRINIT/VRGET/VRNEXT/VRXOR, VCALLMS/VCALLMSR (rt_vu0_callms hook), LQC2, SQC2,
+-QMTC2, QMFC2, CFC2, CTC2 (+ .I/.NI). Everything else (MAX/MINI, OPMULA/OPMSUB, CLIP, FTOI/ITOF, DIV/SQRT/RSQRT,
++VMAX, VMINI, VITOF0, VFTOI0, VSQRT, VMOVE, VMR32, VABS, VNOP, VWAITQ, VRINIT/VRGET/VRNEXT/VRXOR, VCALLMS/VCALLMSR (rt_vu0_callms hook), LQC2, SQC2,
++QMTC2, QMFC2, CFC2, CTC2 (+ .I/.NI). Everything else (OPMULA/OPMSUB, CLIP, the other FTOI/ITOF, DIV/RSQRT,
+ integer and VU-memory instructions, BC2x, CTC2 to CMSAR1) is reported unsupported (stmt returns None).
+ """
+ FIELDS = "xyzw"
+@@ -58,6 +58,20 @@ def _clean(st, n, i):
+     return n == 0 or bool(st >> (4 * n + i) & 1)
+ 
+ 
++def minmax(base):
++    """(max?, kind) of VMAX / VMINI in every form (lane-wise '', broadcast 'x'..'w', 'i'), else None."""
++    for fam, mx in (("vmax", 1), ("vmini", 0)):
++        if base.startswith(fam) and base[len(fam):] in ("", "x", "y", "z", "w", "i"):
++            return mx, base[len(fam):]
++    return None
++
++
++def _sqrt_src(o):
++    """(VF, lane) of VSQRT Q, VF[ft]ftf."""
++    v = next(x for x in o if x[0] == "vf")
++    return v[1], FIELDS.index(v[2])
++
++
+ def stmt(insn, st, R, W, mem_addr):
+     """C statement(s) for one VU0 instruction, or None when unsupported. st: clean-lane state before the instruction
+     (int bit 4*n+i = lane i of VF[n], ACC = n 32) or None (no knowledge: clamp every operand, clamp results).
+@@ -127,6 +141,15 @@ def stmt(insn, st, R, W, mem_addr):
+         return "vu0_move(c, 0x%x, %d, %d, %d, %d);" % (_dest(o[0][2]), t, s, base == "vmr32", base == "vabs")
+     if base in ("vnop", "vwaitq"):
+         return ";"
++    mm = minmax(base)
++    if mm is not None:
++        t, bc = ("VU0_IREG", 0) if mm[1] == "i" else (o[2][1], FIELDS.index(mm[1]) if mm[1] else -1)
++        return "vu0_minmax(c, %d, %d, 0x%x, %d, %s, %d);" % (mm[0], o[0][1], _dest(o[0][2]), o[1][1], t, bc)
++    if base in ("vitof0", "vftoi0"):
++        t, s = o[0][1], o[1][1]
++        return "vu0_%s(c, 0x%x, %d, %d);" % (base, _dest(o[0][2]), t, s) if t else ";"
++    if base == "vsqrt":
++        return "vu0_vsqrt(c, vu0_lane(c, %d, %d));" % _sqrt_src(o)
+     if base in ("vrinit", "vrxor"):
+         s, fsf = o[1][1], FIELDS.index(o[1][2])
+         return "vu0_%s(c, vu0_lane(c, %d, %d));" % (base[1:], s, fsf)
+@@ -176,7 +199,7 @@ def vf_writes(insn):
+     f = fmac(base) if m.startswith("v") else None
+     if f is not None:
+         return {ACC if o[0][0] == "acc" else o[0][1]} - {0}
+-    if base in ("vmove", "vmr32", "vabs", "vrget", "vrnext"):
++    if base in ("vmove", "vmr32", "vabs", "vrget", "vrnext", "vitof0", "vftoi0") or minmax(base):
+         return {o[0][1]} - {0}
+     return set()
+ 
+@@ -254,6 +277,25 @@ def stmt_loc(insn, st, R, W, mem_addr):
+         lanes = _lanes(o[0][2])
+         return "{ uint32_t %s; %s }" % (", ".join("x%d_ = %s%s" % (i, _lv(s, (i + rot) & 3), mask) for i in lanes),
+                                        " ".join("v%d_%d = x%d_;" % (t, i, i) for i in lanes))
++    mm = minmax(base)
++    if mm is not None:
++        d, s = o[0][1], o[1][1]
++        if d == 0:
++            return ";"
++        lanes = _lanes(o[0][2])
++        tv = ["c->vu0.vi[21]" if mm[1] == "i" else _lv(o[2][1], FIELDS.index(mm[1]) if mm[1] else i) for i in range(4)]
++        return "{ uint32_t %s; %s }" % (
++            ", ".join("x%d_ = vu0_minmax1(%d, %s, %s)" % (i, mm[0], _lv(s, i), tv[i]) for i in lanes),
++            " ".join("v%d_%d = x%d_;" % (d, i, i) for i in lanes))
++    if base in ("vitof0", "vftoi0"):
++        t, s = o[0][1], o[1][1]
++        if t == 0:
++            return ";"
++        lanes = _lanes(o[0][2])
++        return "{ uint32_t %s; %s }" % (", ".join("x%d_ = vu0_%s(%s)" % (i, base[1:], _lv(s, i)) for i in lanes),
++                                       " ".join("v%d_%d = x%d_;" % (t, i, i) for i in lanes))
++    if base == "vsqrt":
++        return "vu0_vsqrt(c, %s);" % _lv(*_sqrt_src(o))
+     if base in ("vrinit", "vrxor"):
+         s, fsf = o[1][1], FIELDS.index(o[1][2])
+         return "vu0_%s(c, %s);" % (base[1:], _lv(s, fsf))
+@@ -345,7 +387,9 @@ def transfer(insn, st):
+             bit = 1 << (4 * t + i)
+             new = new | bit if _clean(st, s, (i + rot) & 3) else new & ~bit
+         return new
+-    if base in ("vrget", "vrnext") and o[0][1]:
++    if (base == "vftoi0" or minmax(base)) and o[0][1]:
++        return st & ~sum(1 << (4 * o[0][1] + i) for i in _lanes(o[0][2]))
++    if base in ("vrget", "vrnext", "vitof0") and o[0][1]:
+         return st | sum(1 << (4 * o[0][1] + i) for i in _lanes(o[0][2]))
+     return st
+ 
+diff --git a/tree/src/runtime/r5900_rt.h b/tree/src/runtime/r5900_rt.h
+index 9ed6099..ffdcd3b 100644
+--- a/tree/src/runtime/r5900_rt.h
++++ b/tree/src/runtime/r5900_rt.h
+@@ -590,12 +590,16 @@ static inline R5900Reg128 mmi_pminh(R5900Reg128 a, R5900Reg128 b) {
+ static inline R5900Reg128 mmi_ppacb(R5900Reg128 s, R5900Reg128 t) {
+     R5900Reg128 r; for (int i = 0; i < 8; i++) { r.b[i] = t.b[2 * i]; r.b[8 + i] = s.b[2 * i]; } return r;
+ }
++static inline R5900Reg128 mmi_ppach(R5900Reg128 s, R5900Reg128 t) {
++    R5900Reg128 r; for (int i = 0; i < 4; i++) { r.h[i] = t.h[2 * i]; r.h[4 + i] = s.h[2 * i]; } return r;
++}
+ static inline R5900Reg128 mmi_pextub(R5900Reg128 s, R5900Reg128 t) {
+     R5900Reg128 r; for (int i = 0; i < 8; i++) { r.b[2 * i] = t.b[8 + i]; r.b[2 * i + 1] = s.b[8 + i]; } return r;
+ }
+ static inline R5900Reg128 mmi_psllh(R5900Reg128 t, int sa) { for (int i = 0; i < 8; i++) t.h[i] = (uint16_t)(t.h[i] << (sa & 15)); return t; }
+ static inline R5900Reg128 mmi_psrlh(R5900Reg128 t, int sa) { for (int i = 0; i < 8; i++) t.h[i] = (uint16_t)(t.h[i] >> (sa & 15)); return t; }
+ static inline R5900Reg128 mmi_psrah(R5900Reg128 t, int sa) { for (int i = 0; i < 8; i++) t.sh[i] = (int16_t)(t.sh[i] >> (sa & 15)); return t; }
++static inline R5900Reg128 mmi_psraw(R5900Reg128 t, int sa) { for (int i = 0; i < 4; i++) t.w[i] = (uint32_t)((int32_t)t.w[i] >> (sa & 31)); return t; }
+ 
+ /* ------------------------------------------------------------------ VU0 macro mode (COP2)
+  * Semantics: PCSX2 v2.6.3's EE-interpreter model of the VU0 macro instructions (VUops.cpp: vuDouble operands,
+@@ -686,6 +690,45 @@ VU0_INLINE void vu0_move(R5900Ctx *c, unsigned dest, int t, int s, int rot, int
+     if (dest & 2) c->vu0.vf[t].w[2] = r2;
+     if (dest & 1) c->vu0.vf[t].w[3] = r3;
+ }
++/* VITOF0 lane: signed 32-bit integer -> single (host FPU in round-toward-zero, as the FMACs) */
++VU0_INLINE uint32_t vu0_itof0(uint32_t x) { return f2u((float)(int32_t)x); }
++VU0_INLINE void vu0_vitof0(R5900Ctx *c, unsigned dest, int t, int s)
++{
++    uint32_t r[4];
++    for (int i = 0; i < 4; i++) r[i] = vu0_itof0(vu0_lane(c, s, i));
++    if (t == 0) return;
++    for (int i = 0; i < 4; i++) if (dest & (8u >> i)) c->vu0.vf[t].w[i] = r[i];
++}
++/* VFTOI0 lane: single -> signed 32-bit integer, truncated, saturated */
++VU0_INLINE uint32_t vu0_ftoi0(uint32_t x)
++{
++    uint32_t e = (x >> 23) & 0xFF;
++    if (e >= 0x9E) return (x & 0x80000000u) ? 0x80000000u : 0x7FFFFFFFu;
++    return e < 0x7F ? 0u : (uint32_t)(int32_t)u2f(x);
++}
++VU0_INLINE void vu0_vftoi0(R5900Ctx *c, unsigned dest, int t, int s)
++{
++    uint32_t r[4];
++    for (int i = 0; i < 4; i++) r[i] = vu0_ftoi0(vu0_lane(c, s, i));
++    if (t == 0) return;
++    for (int i = 0; i < 4; i++) if (dest & (8u >> i)) c->vu0.vf[t].w[i] = r[i];
++}
++/* VMAX / VMINI lane: the raw bits compared as sign + magnitude, no clamp (PCSX2 fp_max / fp_min) */
++VU0_INLINE uint32_t vu0_minmax1(int max, uint32_t a, uint32_t b)
++{
++    int gt = (int32_t)a > (int32_t)b;
++    if ((a & b) >> 31) gt = !gt;
++    return gt == max ? a : b;
++}
++VU0_INLINE void vu0_minmax(R5900Ctx *c, int max, int d, unsigned dest, int s, int t, int bc)
++{
++    uint32_t r[4];
++    for (int i = 0; i < 4; i++) r[i] = vu0_minmax1(max, vu0_lane(c, s, i), vu0_lane(c, t, bc < 0 ? i : bc));
++    if (d == 0) return;
++    for (int i = 0; i < 4; i++) if (dest & (8u >> i)) c->vu0.vf[d].w[i] = r[i];
++}
++/* VSQRT: Q = sqrt(|x|), a zero or denormal operand gives +0 (flags and FDIV timing are not modelled) */
++VU0_INLINE void vu0_vsqrt(R5900Ctx *c, uint32_t x) { c->vu0.vi[22] = f2u(__builtin_sqrtf(u2f(vu0_clamp(x) & 0x7FFFFFFFu))); }
+ /* VRGET/VRNEXT destination: the dest lanes of VF[t] = v */
+ VU0_INLINE void vu0_fill(R5900Ctx *c, unsigned dest, int t, uint32_t v)
+ {
