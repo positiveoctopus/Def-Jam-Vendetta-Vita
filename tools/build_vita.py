@@ -112,7 +112,7 @@ if st.pad:
 shutil.copyfile(VITA + "/module_config.yml", L + "/m.yml")
 run(SDK + "/bin/vita-elf-create", "-e", "m.yml", "djv.elf", "djv.velf", cwd=L)
 run(SDK + "/bin/vita-make-fself", "-c", "-s", "djv.velf", "eboot.bin", cwd=L)
-run(SDK + "/bin/vita-mksfoex", "-s", "TITLE_ID=" + A.title_id, "-s", "APP_VER=01.00", "-d", "ATTRIBUTE2=12", "Def Jam Vendetta", "param.sfo", cwd=L)
+run(SDK + "/bin/vita-mksfoex", "-s", "TITLE_ID=" + A.title_id, "-s", "APP_VER=01.01", "-d", "ATTRIBUTE2=12", "Def Jam Vendetta", "param.sfo", cwd=L)
 LA = os.path.join(P, "livearea"); add = []
 for f in ("discmap.txt", "iso_meta.bin"): add += ["-a", "%s/%s=disc/%s" % (W, f, f)]
 OWN = os.path.join(P, "work", "livearea")                   # the user's own pictures, same names: never part of the pack

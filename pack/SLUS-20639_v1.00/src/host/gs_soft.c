@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 /* gs_soft.c - host back-end: draws into the exact GS video memory, slow and simple; the reference pictures. */
 #include "hle.h"
 #include "geo.h"
@@ -160,6 +161,10 @@ void gsb_prim(int type, const GsVtx *v, int n)
 {
     if (gsb_off) return;
     setup();
+    if (gs_lazy_n) {
+        gs_sync(g.fbp, g.fbw, (int)g.fpsm, 1024, 512); gs_sync(g.zbp, g.fbw, (int)g.zpsm, 1024, 512);
+        if (gs_prim >> 4 & 1) { uint64_t t = gs_reg[GS_TEX0_1 + (gs_prim >> 9 & 1)]; gs_sync(g.tbp, g.tbw, g.tpsm, 1u << GS_F(t, 26, 4), 1u << GS_F(t, 30, 4)); }
+    }
     trace(type, v, n);
     if (!g.fbw) return;
     float tc[3][3];
@@ -293,6 +298,7 @@ static void shot(uint64_t frame)
     char n[512]; snprintf(n, sizeof n, "%s%05llu.ppm", pre, (unsigned long long)frame);
     FILE *f = fopen(n, "wb"); if (!f) return;
     fprintf(f, "P6 %d %d 255\n", w, h);
+    gs_lazy_flush();
     for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
         uint32_t c = gs_rd(bp, bw, psm, px + x, py + y);
         if ((psm & 15) == 2 || (psm & 15) == 10) c = gs_expand16(c, 0);
@@ -324,14 +330,19 @@ void gsb_frame(uint64_t frame)                               /* at every vertica
 /* DJV_SKIPVU=1: like the Vita when it is behind, the vertex programs of every second picture do not run (the other
  * pictures must come out the same). DJV_SKIPDRAW=n: only every n-th picture is prepared at all (djv_draw.c); neither the
  * game's course nor the pictures that remain may change. DJV_DUMP=frame,...: the game's memory in a file */
+#include "gfx_ref.h"
 extern uint64_t hle_gs_priv(uint32_t off);
 extern int djv_draw_skip;
+static uint32_t lh, lt;
 void hle_pack_gs_priv(uint32_t off, uint64_t v)
 {
     static int on = -1, nth; static uint32_t n, from;
     (void)v;
     if (on < 0) { on = getenv("DJV_SKIPVU") != NULL; nth = getenv("DJV_SKIPDRAW") ? atoi(getenv("DJV_SKIPDRAW")) : 0; from = getenv("DJV_SKIPFROM") ? (uint32_t)atoi(getenv("DJV_SKIPFROM")) : 0; }
-    if (!(on || nth) || (off != 0x70 && off != 0x90) || !(hle_gs_priv(0) & (off == 0x90 ? 2 : 1))) return;
+    if ((off != 0x70 && off != 0x90) || !(hle_gs_priv(0) & (off == 0x90 ? 2 : 1))) return;
+    gfx_ref_flip();
+    if (lt == lh) gfx_flip();                                /* (DJV_LATE: no picture is complete here) */
+    if (!(on || nth)) return;
     n++;
     if (nth) vu1_skip = djv_draw_skip = n % (uint32_t)nth != 0 && hle_frame >= from; else vu1_skip = n & 1;
 }
@@ -362,17 +373,18 @@ static void ref_report(void)
     LOG("GFX ref: %llu KB of lists, %llu KB copied, %u transfers in place, %u watched again, %llu lines changed unnoticed\n", (unsigned long long)(ref_all >> 10),
         (unsigned long long)(ref_copied >> 10), gfx_ref_stat.used, gfx_ref_stat.relearn, (unsigned long long)ref_stale);
 }
+static void by_copy(int ch, const uint8_t *p, uint32_t n) { ref_copied += n; gfx_run_list(ch, p, n); }
+static void by_place(int ch, const uint8_t *p, uint32_t n, uint32_t tok)
+{
+    gfx_src = (struct GfxSrc){p, n, tok}; geo_src = gfx_src;
+    gfx_run_list(ch, p, n);
+    gfx_src.n = 0; gfx_src.p = NULL; geo_src = gfx_src;
+}
 static void by_ref(int ch, const uint8_t *p, uint32_t n)
 {
-    uint32_t head, tok;
     if ((ref_all += n) % 65536 < n && ref_all >> 28 != (ref_all - n) >> 28) ref_report();
-    if (!gfx_ref_split(ch, p, n, &head, &tok)) { ref_copied += n; gfx_run_list(ch, p, n); return; }
-    ref_copied += head; ref_stale += (uint64_t)gfx_ref_stale(p, n);
-    if (head) gfx_run_list(ch, p, head);
-    gfx_src = (struct GfxSrc){p + head, n - head, tok};
-    geo_src = gfx_src;
-    gfx_run_list(ch, p + head, n - head);
-    gfx_src.n = 0; gfx_src.p = NULL; geo_src = gfx_src;
+    gfx_ref_send(ch, p, n, by_copy, by_place);
+    if (ch == 1) ref_stale += (uint64_t)gfx_ref_stale(p, n);
 }
 /* DJV_GEOCHK=1: every batch by geo.c and by the program, and the packets of both compared */
 static uint8_t cp[2][1100 * 16 * 4]; static uint32_t cn[2]; static uint64_t c_bat, c_vis, c_vtx, c_bad, c_pic;
@@ -440,12 +452,121 @@ static void pipe_kick(const uint8_t *a, uint32_t na, const uint8_t *b, uint32_t 
     memcpy(pbuf, a, na * 16); memcpy(pbuf + na * 16, b, nb * 16);
     gfx_kick_run(pbuf, na + nb);
 }
+/* DJV_LATE=seed: the lists are run up to three pictures later, as on the Vita, where two other threads read them while the
+ * game goes on. What was to be read in place must still be as it was when it was sent */
+typedef struct { int ch; uint8_t *own; const uint8_t *p; uint32_t n, tok, frame; uint64_t h; } Late;
+static Late lq[1 << 16]; static uint32_t late_rnd; static uint64_t late_refs, late_bad;
+static uint64_t late_hash(const uint8_t *p, uint32_t n) { uint64_t h = n; const uint64_t *w = (const uint64_t *)p; for (uint32_t i = 0; i < n / 8; i++) h = (h ^ w[i]) * 0x9E3779B97F4A7C15ull, h ^= h >> 29; return h; }
+static uint32_t late_rand(void) { late_rnd ^= late_rnd << 13; late_rnd ^= late_rnd >> 17; return late_rnd ^= late_rnd << 5; }
+static void late_run1(void)
+{
+    Late *l = &lq[lt++ & 0xFFFF];
+    if (l->own) { gfx_run_list(l->ch, l->own, l->n); free(l->own); l->own = NULL; return; }
+    late_refs++;
+    if (late_hash(l->p, l->n) != l->h && late_bad++ < 60)
+        LOG("LATE: list %08x + %x (channel %d, sent in frame %u, run in %u) was written before it was read\n", (unsigned)(l->p - hle_ram), l->n, l->ch, l->frame, (unsigned)hle_frame);
+    gfx_src = (struct GfxSrc){l->p, l->n, l->tok}; geo_src = gfx_src;
+    gfx_run_list(l->ch, l->p, l->n);
+    gfx_src.n = 0; gfx_src.p = NULL; geo_src = gfx_src;
+}
+static void late_put(int ch, const uint8_t *p, uint32_t n, int ref, uint32_t tok)
+{
+    if (lh - lt == 1 << 16) late_run1();
+    Late *l = &lq[lh++ & 0xFFFF];
+    *l = (Late){ch, NULL, p, n, tok, (uint32_t)hle_frame, 0};
+    if (ref) l->h = late_hash(p, n); else { l->own = malloc(n); memcpy(l->own, p, n); }
+}
+static void late_drain(void) { while (lt != lh) late_run1(); gs_lazy_flush(); }
+static void late_copy(int ch, const uint8_t *p, uint32_t n) { late_put(ch, p, n, 0, 0); }
+static void late_ref(int ch, const uint8_t *p, uint32_t n, uint32_t tok) { late_put(ch, p, n, 1, tok); }
+static void late(int ch, const uint8_t *p, uint32_t n)       /* DJV_LAG=n: always n pictures late */
+{
+    static uint32_t lag; static uint64_t f; static int fix = -1;
+    if (fix < 0) fix = getenv("DJV_LAG") ? atoi(getenv("DJV_LAG")) : 9;
+    gfx_ref_send(ch, p, n, late_copy, late_ref);
+    if (f != hle_frame) { f = hle_frame; lag = fix == 9 ? late_rand() % 4 : (uint32_t)fix; if (f % 3000 == 0) LOG("LATE: %llu lists in place, %llu written too early; GFX bad %llu\n", (unsigned long long)late_refs, (unsigned long long)late_bad, (unsigned long long)gfx_stat.bad); }
+    while (lt != lh && lq[lt & 0xFFFF].frame + lag < hle_frame) late_run1();
+    for (uint32_t k = late_rand() % 3; k && lt != lh && lag < 2; k--) late_run1();
+}
+/* DJV_GUARD=1: what was sent to be read in place is write-protected for four pictures: who writes there is named, also when
+ * he writes what is there already (the Vita's other threads may see the moment between) */
+#include <signal.h>
+#include <sys/mman.h>
+#include <dlfcn.h>
+#include <execinfo.h>
+#include <ucontext.h>
+typedef struct { const uint8_t *p; uint32_t n, frame; int ch; } Guard;
+static Guard gq[1 << 14]; static uint32_t g_h, g_t;
+static struct { const uint8_t *p; uint32_t n, hits, f0, f1; int ch; void *pc; } gs_hit[256]; static int n_hit;
+static struct { int k; void *pc[6]; uint32_t lo, hi, n, dif; } g_who[400]; static int n_who;
+static void g_prot(const uint8_t *p, uint32_t n, int on)
+{
+    uintptr_t a = (uintptr_t)p & ~4095ul, b = ((uintptr_t)p + n + 4095) & ~4095ul;
+    if (b > a) mprotect((void *)a, b - a, on ? PROT_READ : PROT_READ | PROT_WRITE);
+}
+static struct sigaction g_was;
+static void g_segv(int sig, siginfo_t *si, void *uc)
+{
+    const uint8_t *a = si->si_addr; int found = 0;
+    for (uint32_t i = g_t; i != g_h; i++) {
+        Guard *g = &gq[i & 0x3FFF];
+        if (a < g->p || a >= g->p + g->n) continue;
+        found = 1;
+        int k; for (k = 0; k < n_hit; k++) if (gs_hit[k].p == g->p && gs_hit[k].n == g->n) break;
+        if (k == 256) break;
+        if (k == n_hit) { n_hit++; gs_hit[k].p = g->p; gs_hit[k].n = g->n; gs_hit[k].ch = g->ch; gs_hit[k].f0 = (uint32_t)hle_frame; gs_hit[k].pc = (void *)((ucontext_t *)uc)->uc_mcontext.gregs[REG_RIP]; }
+        gs_hit[k].hits++; gs_hit[k].f1 = (uint32_t)hle_frame;
+        { void *b[12]; int m = backtrace(b, 12), w; uint32_t o = (uint32_t)(a - g->p); memset(b + m, 0, sizeof b - (size_t)m * sizeof *b);
+          for (w = 0; w < n_who; w++) if (g_who[w].k == k && !memcmp(g_who[w].pc, b + 2, 6 * sizeof *b)) break;
+          if (w < 400) { if (w == n_who) { n_who++; g_who[w].k = k; memcpy(g_who[w].pc, b + 2, 6 * sizeof *b); g_who[w].lo = o; }
+            if (o < g_who[w].lo) g_who[w].lo = o; if (o > g_who[w].hi) g_who[w].hi = o; g_who[w].n++; } }
+        break;
+    }
+    if (!found) for (uint32_t i = g_t; i != g_h; i++) { Guard *g = &gq[i & 0x3FFF]; uintptr_t q = (uintptr_t)a >> 12; if (q >= (uintptr_t)g->p >> 12 && q <= ((uintptr_t)g->p + g->n - 1) >> 12) found = 2; }
+    if (!found) { g_was.sa_sigaction(sig, si, uc); return; }
+    mprotect((void *)((uintptr_t)a & ~4095ul), 4096, PROT_READ | PROT_WRITE);
+}
+static void g_end(void)
+{
+    LOG("GUARD: %d lists written within four pictures after they were sent to be read in place\n", n_hit);
+    for (int w = 0; w < n_who; w++) { Dl_info d = {0}; char t[200]; int o = 0; dladdr((void *)g_segv, &d); void *base = d.dli_fbase; 
+        for (int i = 0; i < 6; i++) o += snprintf(t + o, sizeof t - (size_t)o, " %lx", (unsigned long)((char *)g_who[w].pc[i] - (char *)base));
+        LOG("GUARDW: list %08x bytes %x-%x x%u by%s\n", (unsigned)(gs_hit[g_who[w].k].p - hle_ram), g_who[w].lo, g_who[w].hi, g_who[w].n, t); }
+    for (int k = 0; k < n_hit; k++) { Dl_info d = {0}; dladdr(gs_hit[k].pc, &d);
+        LOG("GUARD: %08x + %x channel %d: %u pages, frames %u-%u, first by %s+%lx\n", (unsigned)(gs_hit[k].p - hle_ram), gs_hit[k].n, gs_hit[k].ch, gs_hit[k].hits, gs_hit[k].f0, gs_hit[k].f1, d.dli_sname ? d.dli_sname : "?", (unsigned long)((char *)gs_hit[k].pc - (char *)d.dli_fbase)); }
+}
+static void g_drain(void) { gs_lazy_flush(); while (g_t != g_h) { Guard *g = &gq[g_t++ & 0x3FFF]; g_prot(g->p, g->n, 0); } }
+static int g_keep = 4;                                       /* DJV_GUARD=n: pictures a list must stay as it is */
+static void g_old(void)                                      /* the oldest: open again, unless it was sent once more since */
+{
+    Guard *g = &gq[g_t++ & 0x3FFF];
+    for (uint32_t i = g_t; i != g_h; i++) if (gq[i & 0x3FFF].p == g->p) return;
+    g_prot(g->p, g->n, 0);
+}
+static void g_ref(int ch, const uint8_t *p, uint32_t n, uint32_t tok)
+{
+    (void)tok;
+    if (g_h - g_t == 1 << 14) g_old();
+    gq[g_h++ & 0x3FFF] = (Guard){p, n, (uint32_t)hle_frame, ch};
+    gfx_run_list(ch, p, n);
+    g_prot(p, n, 1);
+}
+static void guard(int ch, const uint8_t *p, uint32_t n)
+{
+    static uint64_t f; static int on;
+    if (!on) { struct sigaction sa; on = 1; memset(&sa, 0, sizeof sa); sa.sa_sigaction = g_segv; sa.sa_flags = SA_SIGINFO | SA_NODEFER; sigaction(SIGSEGV, &sa, &g_was); }
+    while (g_t != g_h && gq[g_t & 0x3FFF].frame + (uint32_t)g_keep < hle_frame) g_old();
+    if (f != hle_frame && (f = hle_frame) % 1500 == 0) g_end();
+    gfx_ref_send(ch, p, n, gfx_run_list, g_ref);
+}
 __attribute__((constructor)) static void piece_init(void)
 {
+    if (getenv("DJV_GUARD")) { if (atoi(getenv("DJV_GUARD")) > 1) g_keep = atoi(getenv("DJV_GUARD")); gfx_sink = guard; gfx_drain = g_drain; return; }
+    if (getenv("DJV_LATE")) { late_rnd = (uint32_t)atoi(getenv("DJV_LATE")) * 2654435761u | 1; gs_lazy_check = 1; gfx_sink = late; gfx_drain = late_drain; return; }
     if (getenv("DJV_PIPE")) gif_kick = pipe_kick;
     geo_off = getenv("DJV_NOGEO") != NULL;
     if (getenv("DJV_GEOCHK")) { geo_check = geo_cmp; geo_room = c_room; geo_send = c_send; }
     const char *v = getenv("DJV_PIECE");
-    if (getenv("DJV_REF")) gfx_sink = by_ref;
+    if (getenv("DJV_REF")) gs_lazy_check = 1, gfx_sink = by_ref;
     if (v && (piece = (uint32_t)atoi(v) & ~15u)) gfx_sink = in_pieces;
 }

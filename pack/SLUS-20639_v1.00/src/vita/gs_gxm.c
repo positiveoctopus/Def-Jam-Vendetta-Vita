@@ -73,7 +73,7 @@ typedef struct { SceGxmColorSurface cs; SceGxmSyncObject *sync; void *mem; uint3
 static Screen scr[3];
 static SceGxmRenderTarget *scr_rt;
 static SceGxmDepthStencilSurface scr_ds;
-typedef struct { uint32_t fbp, w, h; SceGxmRenderTarget *rt; SceGxmColorSurface cs; void *mem; uint64_t used; } Rtt;
+typedef struct { uint32_t fbp, w, h; SceGxmRenderTarget *rt; SceGxmColorSurface cs; void *mem; SceUID id; uint32_t seen; uint64_t used; } Rtt;
 #define NRTT 4
 static Rtt rtt[NRTT];
 static uint32_t scr_of[2] = {~0u, ~0u};                      /* GS frame base of the two display buffers ... */
@@ -246,6 +246,12 @@ static void *tex_mem(uint32_t n)
     double t0 = hle_host_seconds();
     scene_end(); sceGxmFinish(ctx); reap(1);
     gxm_stat.fin_us += (uint64_t)((hle_host_seconds() - t0) * 1e6);
+    if ((p = pool_get(n))) return p;
+    /* what is free is in pieces of other sizes: everything from the start. The GPU is done with it, and the next draws
+     * make their textures again */
+    LOG("GXM: texture memory made anew (%u bytes wanted)\n", n);
+    memset(tex, 0, sizeof tex); memset(freel, 0, sizeof freel);
+    ndead = 0; pool_top = 0;
     return pool_get(n);
 }
 static void *uni_get(uint32_t n)
@@ -293,6 +299,7 @@ static SceGxmTexture *texture(uint64_t t0, uint64_t clamp, uint64_t t1)
         if (!m) { static int once; if (!once++) LOG("GXM: texture memory full\n"); return NULL; }
         gxm_stat.tex_new++; gxm_stat.tex_bytes += n;
         double t0_ = hle_host_seconds();
+        gs_sync(tbp, tbw, psm, w, h);
         if (gs_read_tex(tbp, tbw, psm, w, h, m, st)) ;
         else if (pal) {
             uint8_t *d = m;
@@ -371,6 +378,12 @@ static int free_screen(void)
     return 0;
 }
 static uint32_t disp_fbp[2] = {0, 0x800};                    /* what the game shows (learned from DISPFB) */
+static void rtt_drop(Rtt *r)                                 /* the GPU must be done */
+{
+    if (r->rt) sceGxmDestroyRenderTarget(r->rt);
+    if (r->mem) { sceGxmUnmapMemory(r->mem); sceKernelFreeMemBlock(r->id); }
+    memset(r, 0, sizeof *r);
+}
 static int target(uint32_t fbp, uint32_t fbw)
 {
     for (int i = 0; i < 2; i++)
@@ -379,11 +392,17 @@ static int target(uint32_t fbp, uint32_t fbw)
             return scr_idx[i];
         }
     int free_ = -1;
-    for (int i = 0; i < NRTT; i++) { if (rtt[i].rt && rtt[i].fbp == fbp) return 16 + i; if (!rtt[i].rt && free_ < 0) free_ = i; }
-    if (free_ < 0) return -1;
+    for (int i = 0; i < NRTT; i++) { if (rtt[i].rt && rtt[i].fbp == fbp) { rtt[i].seen = frame_no; return 16 + i; } if (!rtt[i].rt && free_ < 0) free_ = i; }
+    if (free_ < 0) {                                         /* all taken: the one not used for longest */
+        free_ = 0;
+        for (int i = 1; i < NRTT; i++) if ((int32_t)(rtt[i].seen - rtt[free_].seen) < 0) free_ = i;
+        if (rtt[free_].seen == frame_no) return -1;
+        scene_end(); sceGxmFinish(ctx);
+        rtt_drop(&rtt[free_]);
+    }
     Rtt *r = &rtt[free_];
-    r->fbp = fbp; r->w = fbw * 64; r->h = fbw * 64 <= 256 ? 256 : 512;
-    r->mem = gpu_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, r->w * r->h * 4, SCE_GXM_MEMORY_ATTRIB_RW, NULL);
+    r->fbp = fbp; r->seen = frame_no; r->w = fbw * 64; r->h = fbw * 64 <= 256 ? 256 : 512;
+    r->mem = gpu_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, r->w * r->h * 4, SCE_GXM_MEMORY_ATTRIB_RW, &r->id);
     if (!r->mem) return -1;
     memset(r->mem, 0, r->w * r->h * 4);
     SceGxmRenderTargetParams tp;
@@ -836,7 +855,17 @@ void gxm_present(uint32_t fbp, uint32_t w, uint32_t h)
     if (w >= 256 && w <= 1024) src_w = w;
     if (h >= 200 && h <= 1024) src_h = h;
     disp_gen[k] = gs_range_gen(fbp, 8, 0, 512, 224);
-    if (scr_idx[k] < 0) { gxm_stat.empty++; return; }        /* nothing new was drawn */
+    if (scr_idx[k] < 0) {                                    /* nothing new was drawn */
+        gxm_stat.empty++;
+        /* but the buffers, which only a shown picture empties, fill up: with them full nothing would ever be drawn again */
+        if (nv > VTX_MAX / 2 || ni > IDX_MAX / 2 || nu > UNI_BYTES / 2) {
+            if (gxm_stat.rescued++ < 20) LOG("GXM: buffers full without a picture (%u vertices, %u indices), emptied\n", nv, ni);
+            scene_end(); sceGxmFinish(ctx);
+            notif[fidx] = frame_no;
+            frame_next();
+        }
+        return;
+    }
     int s = scr_idx[k];
     scene_begin(s);
     if (!djv_stretch) bars();

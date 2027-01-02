@@ -20,6 +20,14 @@ non ancora rimisurata.
 Mai provati: sospensione e ripresa della console, le altre modalita' di gioco.
 Barre, menu e scritte in 16:9 sono allargati; i filmati restano in 4:3.
 
+## Versioni
+
+- **1.0.1**: corretto il blocco dell'immagine con l'audio che continua (segnalato durante la pausa nella sfida contro Drake).
+  Le liste delle texture dei lottatori potevano essere lette mentre il gioco le riscriveva, e una volta riempiti i buffer
+  della GPU l'immagine non tornava piu': ora le parti che cambiano sono sempre copiate, i dati senza senso scartati e i
+  buffer svuotati. Incontri a 3 e 4: le texture dei lottatori (257 KB ciascuna) non sono piu' riscritte a ogni immagine.
+- **1.0.0**: prima versione.
+
 ## Installazione su PS Vita
 
 1. Costruire `djv.vpk` dal proprio disco (vedi sotto) e installarlo. Qui non c'e' un VPK pronto: conterrebbe il gioco.
@@ -77,7 +85,9 @@ VITASDK=~/vitasdk venv/bin/python tools/build_vita.py
 - `hooks.def`: funzioni sostituite; `djv_cd.c`, `djv_pad.c`, `djv_mtap.c`: CD, controller, multitap;
 - `ps2_gif.c`, `ps2_vu1.c`, `vita/gs_gxm.c`: grafica della PS2 su sceGxm; `host/gs_soft.c`: la stessa su PC;
 - `gfx_ref.c`: riconosce modelli e texture che non cambiano da un'immagine all'altra e li fa leggere sul posto invece di
-  copiarli (`DJV_REF=1` lo prova su PC e conta cio' che cambia senza essere visto);
+  copiarli (`DJV_REF=1` lo prova su PC e conta cio' che cambia senza essere visto).
+  Matrici e comandi sono sempre copiati. `DJV_GUARD=10` protegge in scrittura per 10 immagini cio' che e' letto sul posto
+  e segnala chi lo riscrive; `DJV_LATE=1 DJV_LAG=3` esegue le liste in ritardo, come fanno i tre core;
 - `djv_snd.c`, `djv_mix.c`: il driver audio del gioco (48 voci ADPCM);
 - `djv_movie.c`, `mpc.c`: lettore dei filmati;
 - `djv_math.c`: funzioni del gioco riscritte a mano perche' pesanti (matrici, seno e coseno, quaternioni, ricampionatore

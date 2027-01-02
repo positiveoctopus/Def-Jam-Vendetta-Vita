@@ -6,6 +6,7 @@
 #include <stdlib.h>
 
 struct GfxStat gfx_stat;
+struct GfxSrc gfx_src;
 
 /* ------------------------------------------------------------------ video memory layout */
 uint8_t gs_vram[0x400000] __attribute__((aligned(64)));
@@ -106,6 +107,7 @@ uint64_t gs_reg[0x80];
 uint32_t gs_prim;
 uint32_t gs_clut[256], gs_clut_gen;
 static uint32_t clut_cbp[2];
+static void lazy_range(uint32_t a, uint32_t b);
 static GsVtx vq[3];
 static int nvq;
 static struct { int on; uint32_t x, y, w, h, bp, bw, sx, sy; int psm; uint8_t carry[16]; int nc; } up;
@@ -125,6 +127,7 @@ static void clut_load(uint64_t t)
     default: return;
     }
     int n = psm == PSM_T8 || psm == PSM_T8H ? 256 : 16;
+    if (gs_lazy_n) { if (csm) gs_lazy_flush(); else lazy_range(cbp, cbp + 4); }   /* 16 x 16 */
     gsb_vram_needed(cbp, 1, cpsm, 0, 0, 16, 16);
     int ch = 0;
     if (!csm && cpsm == PSM_CT32 && !csa) {                  /* the usual case: 16 x 16 colours = 4 blocks in a row */
@@ -253,6 +256,37 @@ static uint64_t hash64(const uint8_t *p, uint32_t n)
     return (uint64_t)(a ^ (c * 31u)) << 32 | (b + d * 17u);
 }
 #endif
+/* Large textures that are read in place are not written to video memory at once: every wrestler's (257 KB) goes to the same
+ * place, one after the other, in every picture, and the GPU's copies are found by the blocks' numbers alone. Only who
+ * really reads the place (or writes a part of it) has the last one written. The data may be relied on for some pictures
+ * only, so what was not replaced by then is written */
+#define NLAZY 8
+#define LAZY_AGE 5
+static struct Lazy { const uint8_t *p; uint32_t n, a, b, flip; uint64_t h; __typeof__(up) up; } lazy[NLAZY];
+int gs_lazy_n, gs_lazy_check;
+struct LazyStat gs_lazy_stat;
+static void write_whole(const uint8_t *p);
+static uint64_t hash64(const uint8_t *p, uint32_t n);
+static void lazy_write(int i)
+{
+    struct Lazy l = lazy[i];
+    __typeof__(up) keep = up;
+    lazy[i] = lazy[--gs_lazy_n];
+    if (gs_lazy_check && hash64(l.p, l.n) != l.h) gs_lazy_stat.stale++;
+    up = l.up;
+    write_whole(l.p);
+    up = keep;
+    gs_lazy_stat.written++;
+}
+static void lazy_range(uint32_t a, uint32_t b)               /* blocks a to b - 1 will be read or partly written */
+{
+    for (int i = gs_lazy_n; i--;) if ((a < lazy[i].b && b > lazy[i].a) || b > 0x4000 + lazy[i].a) lazy_write(i);   /* past the end: again from 0 */
+}
+void gs_lazy_flush(void) { while (gs_lazy_n) lazy_write(0); }     /* before the memory they are in is given other data */
+void gs_sync(uint32_t bp, uint32_t bw, int psm, uint32_t w, uint32_t h)
+{
+    if (gs_lazy_n) lazy_range(bp, bp + ((psm & 0x30) == 0x30 ? 0x4000 : block_span(bw, psm, w, h)));
+}
 /* whole rectangles from (0,0) or block-aligned: the address of every texel is the block's plus a fixed pattern */
 static uint16_t pat8[16][16], pat4[16][32]; static uint8_t pat32[8][8]; static int pat_ok;
 static void pats(void)
@@ -275,6 +309,7 @@ int gs_read_tex(uint32_t bp, uint32_t bw, int psm, uint32_t w, uint32_t h, void 
     if (!pat_ok) pats();
     uint32_t bx = psm == PSM_T8 ? 16 : psm == PSM_T4 ? 32 : 8, by = psm == PSM_CT32 ? 8 : 16;
     if (psm != PSM_T8 && psm != PSM_T4 && psm != PSM_CT32) return 0;
+    gs_sync(bp, bw, psm, w, h);
     for (uint32_t y = 0; y < h; y += by) for (uint32_t x = 0; x < w; x += bx) {
         uint32_t nx = w - x < bx ? w - x : bx, ny = h - y < by ? h - y : by;
         if (psm == PSM_T8) {
@@ -436,7 +471,6 @@ static void write_whole(const uint8_t *p)
     }
     (void)n;
 }
-struct GfxSrc gfx_src;
 void (*gfx_drain)(void);
 static uint64_t content(const uint8_t *p, uint32_t n)        /* hash64; data read in place is read for it only once */
 {
@@ -458,15 +492,29 @@ static int upload_whole(const uint8_t *p, uint32_t n)
     static struct { uint32_t to, at, size, id, gen; } last[256];
     uint32_t to = up.bp | up.bw << 14 | (uint32_t)up.psm << 20, at = up.sx | up.sy << 16, size = up.w | up.h << 16;
     uint32_t li = mix(mix(to, at), size) >> 24;
+    uint32_t la = up.bp, lb = up.bp + block_span(up.bw, up.psm, up.sx + up.w, up.sy + up.h);
+    int held = -1;                                           /* the same rectangle waits to be written */
+    for (int i = 0; i < gs_lazy_n; i++) if (lazy[i].up.bp == up.bp && lazy[i].up.bw == up.bw && lazy[i].up.psm == up.psm && lazy[i].up.sx == up.sx && lazy[i].up.sy == up.sy && lazy[i].up.w == up.w && lazy[i].up.h == up.h) held = i;
+    int place = p >= gfx_src.p && p + need <= gfx_src.p + gfx_src.n;
+    if (held >= 0 && place && lazy[held].h == hh) { lazy[held].p = p; lazy[held].flip = gfx_stat.flips; }
     int seen = last[li].to == to && last[li].at == at && last[li].size == size && last[li].id == id;
     if (seen && last[li].gen == gs_range_gen(up.bp, up.bw, up.psm, up.sx + up.w, up.sy + up.h)) { gfx_stat.up_same++; gfx_stat.uploads++; up.on = 0; return 1; }
     n_part = 0;
+    if (gs_lazy_n && (held < 0 || (up.sx | up.sy | up.w | up.h) & 31)) { lazy_range(la, lb); held = -1; }
     if (blk_mark(up.bp, up.bw, up.psm, up.sx, up.sy, up.w, up.h, id)) {
         last[li].to = to; last[li].at = at; last[li].size = size; last[li].id = id;
         last[li].gen = gs_range_gen(up.bp, up.bw, up.psm, up.sx + up.w, up.sy + up.h);
         gfx_stat.up_same++; gfx_stat.uploads++; up.on = 0;
         return 1;
     }
+    if (place && need >= 65536 && !n_part && lb <= 0x4000 && (held >= 0 || gs_lazy_n < NLAZY) && !((up.sx | up.sy | up.w | up.h) & 31)) {
+        if (held < 0) held = gs_lazy_n++; else gs_lazy_stat.dropped++;
+        lazy[held] = (struct Lazy){p, need, la, lb, gfx_stat.flips, hh, up};
+        touch(up.bp, up.bw, up.psm, up.sx + up.w, up.sy + up.h);
+        upload_done();
+        return 1;
+    }
+    if (held >= 0) { if (held != gs_lazy_n - 1) lazy[held] = lazy[gs_lazy_n - 1]; gs_lazy_n--; }   /* written over as a whole */
     write_whole(p);
     if (n_part < 256) for (int i = 0; i < n_part; i++) { uint64_t t = hash64(gs_vram + part[i] * 256u, 256); blk_id[part[i]] = (uint32_t)(t ^ t >> 32); }
     touch(up.bp, up.bw, up.psm, up.sx + up.w, up.sy + up.h);
@@ -503,7 +551,7 @@ static void upload_cut(void)                             /* the game gives up a 
 }
 static void upload_px(const uint8_t *p, uint32_t n)
 {
-    if (!up.x && !up.y && !up.nc) { gfx_stat.up_part++; blk_mark(up.bp, up.bw, up.psm, up.sx, up.sy, up.w, up.h, 0); touch(up.bp, up.bw, up.psm, up.sx + up.w, up.sy + up.h); }
+    if (!up.x && !up.y && !up.nc) { gs_sync(up.bp, up.bw, up.psm, up.sx + up.w, up.sy + up.h); gfx_stat.up_part++; blk_mark(up.bp, up.bw, up.psm, up.sx, up.sy, up.w, up.h, 0); touch(up.bp, up.bw, up.psm, up.sx + up.w, up.sy + up.h); }
     switch (up.psm) {
     case PSM_CT32: case PSM_Z32:
         for (; n >= 4 && up.on; n -= 4, p += 4) { uint32_t v; memcpy(&v, p, 4); up_px(v); }
@@ -540,6 +588,7 @@ static void trx_start(uint64_t dir)
         int sp = GS_F(b, 24, 6), dp = GS_F(b, 56, 6), dr = GS_F(pos, 59, 2);
         uint32_t sx = GS_F(pos, 0, 11), sy = GS_F(pos, 16, 11), dx = GS_F(pos, 32, 11), dy = GS_F(pos, 48, 11);
         gfx_stat.l2l++;
+        if (gs_lazy_n) lazy_range(0, 0x4001);
         gsb_vram_needed(sbp, sbw, sp, sx, sy, w, h);
         for (uint32_t j = 0; j < h; j++)
             for (uint32_t i = 0; i < w; i++) {
@@ -611,6 +660,45 @@ void gs_write(int r, uint64_t v)
 static struct Gif { uint32_t nloop, nreg, ri; int eop, flg, active, fresh; uint64_t regs; } gif[4];
 static uint32_t gif_q;
 
+/* Data that is no GIF data (a list torn or read at the wrong place) would set the GS's registers at random, and nothing
+ * sets all of them right again: the picture would stay lost for good. What the game never writes is taken as the sign of it:
+ * the rest of the packet is dropped (PATH1), or the path is closed until the next picture (PATH2, PATH3) */
+static int now_path, torn, closed[4];
+static const uint8_t *now_at;
+static int bad_psm(uint32_t m) { return !(m <= 2 || m == 0x0A || m == 0x13 || m == 0x14 || m == 0x1B || m == 0x24 || m == 0x2C || (m >= 0x30 && m <= 0x32) || m == 0x3A); }
+static int nonsense(int r, uint64_t v)
+{
+    switch (r) {
+    case GS_TEX0_1: case GS_TEX0_2: return GS_F(v, 26, 4) > 10 || GS_F(v, 30, 4) > 10 || bad_psm(GS_F(v, 20, 6));
+    case GS_FRAME_1: case GS_FRAME_2: return now_path == 1 || (v & 0xC0C0FE00u) || !GS_F(v, 16, 6) || bad_psm(GS_F(v, 24, 6));
+    case GS_BITBLTBUF: return now_path == 1 || (v & 0xC0C0C000C0C0C000ull) || bad_psm(GS_F(v, 24, 6)) || bad_psm(GS_F(v, 56, 6));
+    case GS_TRXREG: return now_path == 1 || (v & 0xFFFFF000FFFFF000ull);
+    case GS_TRXDIR: return now_path == 1 || (v & 3) == 1;
+    }
+    return r > 0x62 || (now_path == 1 && r >= 0x18);
+}
+static void write_ad(int r, uint64_t v)
+{
+    if (torn) return;
+    if (!nonsense(r, v)) { gs_write(r, v); return; }
+    torn = 1;
+    if (now_path > 1) closed[now_path] = 1;
+    if (gfx_stat.torn++ < 40) {
+        uint32_t w[8]; memcpy(w, now_at, 32);
+        int in = gfx_src.p && now_at >= gfx_src.p && now_at < gfx_src.p + gfx_src.n;
+        LOG("GS: nonsense from PATH%d: register %02x = %08x%08x; in a list %s %08x + %x at picture %u; it begins %08x %08x %08x %08x %08x %08x %08x %08x\n", now_path, r, (unsigned)(v >> 32), (unsigned)v,
+            in ? "in place at" : "copied", in ? (unsigned)(gfx_src.p - hle_ram) : 0, gfx_src.n, gfx_stat.flips, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+    }
+}
+void gfx_flip(void)                                          /* between two pictures: nothing is under way */
+{
+    gfx_stat.flips++;
+    for (int i = gs_lazy_n; i--;) if (gfx_stat.flips - lazy[i].flip > LAZY_AGE) lazy_write(i);
+    for (int p = 1; p < 4; p++) {
+        if (p > 1 && gif[p].active && !closed[p] && gfx_stat.cut++ < 20) LOG("GS: PATH%d ends a picture within a packet (%u left)\n", p, gif[p].nloop);
+        gif[p].active = 0; closed[p] = 0;
+    }
+}
 static void packed(int r, const uint64_t *d)
 {
     uint64_t a = d[0], b = d[1];
@@ -622,7 +710,7 @@ static void packed(int r, const uint64_t *d)
     case 4: gs_write((b >> 47) & 1 ? GS_XYZF3 : GS_XYZF2, (a & 0xFFFF) | (((a >> 32) & 0xFFFF) << 16) | (((b >> 4) & 0xFFFFFF) << 32) | (((b >> 36) & 0xFF) << 56)); break;
     case 5: gs_write((b >> 47) & 1 ? GS_XYZ3 : GS_XYZ2, (a & 0xFFFF) | (((a >> 32) & 0xFFFF) << 16) | (b << 32)); break;
     case 10: gs_write(GS_FOG, ((b >> 36) & 0xFF) << 56); break;
-    case 14: gs_write((int)(b & 0x7F), a); break;
+    case 14: write_ad((int)(b & 0x7F), a); break;
     case 15: break;
     default: gs_write(r, a);
     }
@@ -689,7 +777,10 @@ static uint32_t fast412(struct Gif *g, const uint8_t *p, uint32_t qwc)
 void gfx_gif(int path, const uint8_t *data, uint32_t qwc)
 {
     struct Gif *g = &gif[path];
+    if (closed[path]) return;
+    now_path = path; now_at = data; torn = 0;
     while (qwc) {
+        if (torn) { g->active = 0; return; }
         if (g->active && g->flg >= 2) {                      /* image data in one piece */
             uint32_t n = g->nloop < qwc ? g->nloop : qwc;
             upload(data, n * 16);
@@ -747,8 +838,10 @@ void gfx_xgkick(uint32_t addr)
         if (gfx_stat.bad++ < 20) LOG("GFX: XGKICK at %03x has no end\n", addr);
         return;
     }
+    now_path = 1; now_at = vu1_mem + addr * 16; torn = 0;   /* only here: with gif_kick this is not the GS's thread */
     g->active = 0;
     for (int n = 0; n < 1024; n++) {
+        if (torn) { g->active = 0; return; }
         if (g->active && !g->ri && g->flg == 0) {
             uint32_t a = (addr + n) & 0x3FF, u = fast412(g, vu1_mem + a * 16, 0x400 - a);
             if (u) { n += (int)u - 1; if (!g->active && g->eop) return; continue; }
@@ -991,16 +1084,17 @@ void hle_pack_vif1_fifo(const uint32_t *w) { gfx_sink(1, (const uint8_t *)w, 16)
 void vu1_report(void);
 void gfx_report(void)
 {
+    LOG("GFX: %u large uploads saved, %u written late, %u stale\n", gs_lazy_stat.dropped, gs_lazy_stat.written, gs_lazy_stat.stale);
     vu1_report();
 #ifdef VU_MEMCHECK
     extern uint64_t vu_mem_out;
     LOG("GFX: %llu VU1 accesses outside the data memory\n", (unsigned long long)vu_mem_out);
 #endif
     LOG("GFX: %llu VU1 programs (%llu instructions), %llu XGKICK, %llu vertices, %llu uploads (%llu px), %llu local copies, "
-        "%llu read-backs, %llu problems\n", (unsigned long long)gfx_stat.mscal, (unsigned long long)vu1.instrs,
+        "%llu read-backs, %llu problems, %u torn, %u cut\n", (unsigned long long)gfx_stat.mscal, (unsigned long long)vu1.instrs,
         (unsigned long long)gfx_stat.xgk, (unsigned long long)gfx_stat.vtx, (unsigned long long)gfx_stat.uploads,
         (unsigned long long)gfx_stat.upload_px, (unsigned long long)gfx_stat.l2l, (unsigned long long)gfx_stat.l2h,
-        (unsigned long long)gfx_stat.bad);
+        (unsigned long long)gfx_stat.bad, gfx_stat.torn, gfx_stat.cut);
     LOG("GFX: %llu uploads unchanged, %llu joined, %llu pixel by pixel\n", (unsigned long long)gfx_stat.up_same, (unsigned long long)gfx_stat.up_joined, (unsigned long long)gfx_stat.up_part);
     LOG("GFX: primitives by type:");
     for (int i = 0; i < 8; i++) LOG(" %llu", (unsigned long long)gfx_stat.prims[i]);

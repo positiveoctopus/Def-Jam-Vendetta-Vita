@@ -50,7 +50,11 @@ enum { PSM_CT32 = 0, PSM_CT24 = 1, PSM_CT16 = 2, PSM_CT16S = 10, PSM_T8 = 0x13, 
 typedef struct { int32_t x, y; uint32_t z; uint32_t rgba; float s, t, q; int32_t u, v; uint32_t f; } GsVtx; /* x,y: 12.4 window */
 extern uint64_t gs_reg[0x80];
 extern uint32_t gs_prim;                  /* PRIM with PRMODE applied */
-extern uint8_t gs_vram[0x400000];
+extern uint8_t gs_vram[0x400000];           /* read it only after gs_sync */
+void gs_sync(uint32_t bp, uint32_t bw, int psm, uint32_t w, uint32_t h);
+void gs_lazy_flush(void);
+extern int gs_lazy_n, gs_lazy_check;
+extern struct LazyStat { uint32_t dropped, written, stale; } gs_lazy_stat;
 extern uint32_t gs_clut[256];             /* raw CLUT buffer: 32-bit entries, or 16-bit entries (low half) */
 extern uint32_t gs_clut_gen;
 #define GS_F(r, lo, n) ((uint32_t)((r) >> (lo)) & ((1u << (n)) - 1u))
@@ -71,5 +75,6 @@ void gsb_vram_needed(uint32_t bp, uint32_t bw, int psm, uint32_t x, uint32_t y, 
 void gfx_run_list(int ch, const uint8_t *p, uint32_t bytes);
 extern void (*gfx_sink)(int ch, const uint8_t *p, uint32_t bytes);
 
-extern struct GfxStat { uint64_t vif[128], mscal, xgk, prims[8], uploads, upload_px, vtx, l2l, l2h, bad, up_same, up_part, up_joined; } gfx_stat;
+extern struct GfxStat { uint64_t vif[128], mscal, xgk, prims[8], uploads, upload_px, vtx, l2l, l2h, bad, up_same, up_part, up_joined; uint32_t torn, cut, flips; } gfx_stat;
+void gfx_flip(void);                         /* a picture is complete */
 #endif

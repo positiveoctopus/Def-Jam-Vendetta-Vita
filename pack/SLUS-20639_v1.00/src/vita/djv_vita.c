@@ -17,7 +17,7 @@ extern int djv_wide;
 int vita_gxdbg, vita_msaa, vita_gxq, vita_w3d_mirror, vita_w3d_audit;
 
 #define PIECE (1u << 20)                                     /* the longest DMA transfer: an upload is never cut */
-enum { REC_GEO = 15, REC_REF, REC_WRAP = 100, REC_SHOW, REC_MOVIE };     /* + REC_REF: a = the data's place, b = its number */
+enum { REC_GEO = 15, REC_REF, REC_WRAP = 100, REC_SYNC, REC_SHOW, REC_MOVIE };     /* + REC_REF: a = the data's place, b = its number */
 typedef struct { uint32_t kind, bytes, a, b; } Rec;          /* 16 bytes, then the data, in 16-byte units */
 
 /* ---- a queue from one thread to one other; sizes are powers of two: head and tail run past 4 GB in a long match.
@@ -103,14 +103,12 @@ static uint64_t ran(SceUID t)
     memset(&i, 0, sizeof i); i.size = sizeof i;
     return t > 0 && sceKernelGetThreadInfo(t, &i) >= 0 ? (uint64_t)i.runClocks : 0;
 }
-static void sink(int ch, const uint8_t *p, uint32_t n)
+static void sink_copy(int ch, const uint8_t *p, uint32_t n)
 {
-    uint32_t head, tok;
-    if (gfx_ref_split(ch, p, n, &head, &tok)) {
-        if (head) { put(&in_, (uint32_t)ch, 0, 0, p, head); copied += head; }
-        put_ref(&in_, (uint32_t)ch, p + head, n - head, tok);
-    } else while (n) { uint32_t k = n > PIECE ? PIECE : n; put(&in_, (uint32_t)ch, 0, 0, p, k); copied += k; p += k; n -= k; }
+    while (n) { uint32_t k = n > PIECE ? PIECE : n; put(&in_, (uint32_t)ch, 0, 0, p, k); copied += k; p += k; n -= k; }
 }
+static void sink_ref(int ch, const uint8_t *p, uint32_t n, uint32_t tok) { put_ref(&in_, (uint32_t)ch, p, n, tok); }
+static void sink(int ch, const uint8_t *p, uint32_t n) { gfx_ref_send(ch, p, n, sink_copy, sink_ref); }
 
 /* ---- core 1: VIF1 and VU1. What they send to the GS goes on through the second queue */
 static struct GfxSrc src1;                                   /* the list that runs now, when it is read in place */
@@ -146,6 +144,7 @@ static int vu_thread(SceSize an, void *ap)
         uint64_t w0 = gs_.wait_us;
         uint32_t kind = q->kind;                             /* the record is the EE's again once it is taken */
         if (kind == REC_SHOW) { vu1_skip = q->a >> 31; put(&gs_, REC_SHOW, q->a, q->b, NULL, 0); }
+        else if (kind == REC_SYNC) put(&gs_, REC_SYNC, 0, 0, NULL, 0);
         else if (kind == REC_MOVIE) { vu1_skip = 0; put(&gs_, REC_MOVIE, q->a, 0, NULL, 0); }
         else if (kind > REC_REF) {
             kind -= REC_REF;
@@ -176,11 +175,13 @@ static int gs_thread(SceSize an, void *ap)
         uint64_t w0 = gxm_stat.wait_us;
         uint32_t kind = q->kind;
         if (kind == REC_SHOW) {
+            gfx_flip();
             gxm_present(q->a & 0xFFFF, q->b & 0xFFFF, q->b >> 16);
             gxm_skip = q->a >> 31;
             skipped += (uint32_t)gxm_skip;
             __atomic_add_fetch(&shows_out, 1, __ATOMIC_SEQ_CST);
         } else if (kind == REC_MOVIE) { gxm_movie_show((int)q->a - 1); gxm_skip = 0; __atomic_add_fetch(&shows_out, 1, __ATOMIC_SEQ_CST); }
+        else if (kind == REC_SYNC) gs_lazy_flush();
         else if (kind > REC_REF) {
             gfx_src = (struct GfxSrc){(const uint8_t *)(uintptr_t)q->a, q->bytes, q->b};
             gfx_gif((int)(kind - REC_REF), gfx_src.p, gfx_src.n / 16);
@@ -197,11 +198,13 @@ static int gs_thread(SceSize an, void *ap)
 }
 static void drain(void)                                      /* until both have read everything queued */
 {
+    put(&in_, REC_SYNC, 0, 0, NULL, 0);
     WAIT_ROOM(&in_, in_.head != __atomic_load_n(&in_.tail, __ATOMIC_SEQ_CST));
     while (gs_.head != __atomic_load_n(&gs_.tail, __ATOMIC_SEQ_CST)) sceKernelDelayThread(200);
 }
 void djv_vita_init(void)
 {
+    LOG("Def Jam Vendetta for PS Vita, pack 1.0.1\n");
     int ok = ring_init(&in_, "djv_in", "djv_in_room") && ring_init(&gs_, "djv_gs", "djv_gs_room");
     SceUID t = sceKernelCreateThread("djv_gs", gs_thread, 0x10000100 - 10, 256 << 10, 0, SCE_KERNEL_CPU_MASK_USER_2, NULL);
     SceUID u = sceKernelCreateThread("djv_vu1", vu_thread, 0x10000100 - 10, 256 << 10, 0, SCE_KERNEL_CPU_MASK_USER_1, NULL);
@@ -238,6 +241,7 @@ static void show(uint64_t fb, uint64_t di)
     row = skip ? row + 1 : 0;
     put(&in_, REC_SHOW, GS_F(fb, 0, 9) * 32 | (uint32_t)skip << 31, w | h << 16, NULL, 0);
     shows_in++;
+    gfx_ref_flip();
     djv_draw_skip = skip;
 }
 /* the movie player's pictures go the same way, so that they never mix with the game's */
@@ -272,11 +276,11 @@ void djv_vita_vblank(uint64_t frame)
         uint32_t n = s.frames - s0.frames, d = n ? n : 1; uint64_t r = ran(ee_id);
         double k = 1e3 * d, f = 1e3 * (frame - f0 ? (double)(frame - f0) : 1), T = (t - t0) * 1e4;
         LOG("vita: f%llu %.1f game frames/s, %.1f pictures/s; EE %u%% VU1 %u%% GS %u%%, EE waited %u ms, VU1 %u ms; per picture: %u draws %u scenes "
-            "%u new textures (%u KB); %u lost %u empty %u skipped (%u by the clock), %u screens as textures; %u ms lost; GFX bad %llu\n", (unsigned long long)frame, (double)(frame - f0) / (t - t0),
+            "%u new textures (%u KB); %u lost %u empty %u skipped (%u by the clock), %u screens as textures; %u ms lost; GFX bad %llu, %u torn, %u cut; %u times recovered; %u uploads saved, %u written late\n", (unsigned long long)frame, (double)(frame - f0) / (t - t0),
             n / (t - t0), (unsigned)((double)(r - r0) / T), (unsigned)((double)(vu - vu0) / T), (unsigned)((double)(gs - gs0) / T),
             (unsigned)((in_.wait_us - st0) / 1000), (unsigned)((gs_.wait_us - wg0) / 1000), (s.draws - s0.draws) / d,
             (s.scenes - s0.scenes) / d, (s.tex_new - s0.tex_new) / d, (unsigned)((s.tex_bytes - s0.tex_bytes) / 1024 / d), s.lost, s.empty,
-            skipped, by_clock, s.old_scr, (unsigned)(lost_us / 1000), (unsigned long long)g.bad);
+            skipped, by_clock, s.old_scr, (unsigned)(lost_us / 1000), (unsigned long long)g.bad, g.torn, g.cut, s.rescued, gs_lazy_stat.dropped, gs_lazy_stat.written);
         LOG("vita: ms per game frame: EE %.1f VU1 %.1f GS %.1f; ms per picture: VU1 %.1f (VIF1 %.1f GIF %.1f) GS %.1f (show %.1f) GPU wait %.1f textures %.1f finish %.1f "
             "scenes %.1f; %u flushes, uploads %u (%u same, %u joined, %u slow), %u local copies; lists per game frame: %u KB copied, %u KB in place, %u watched again, "
             "%u KB from VU1; geometry: %u batches made (%u KB, %u refused, %u times anew), per picture %u drawn, %u out of sight, %u to clip\n", (r - r0) / f, (vu - vu0) / f, (gs - gs0) / f, (vu - vu0) / k, (vu_ch[1] - l0[1]) / k, (vu_ch[2] - l0[2]) / k, (gs - gs0) / k,
